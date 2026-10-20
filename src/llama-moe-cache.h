@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <vector>
@@ -84,6 +85,10 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // log the counters accumulated since the previous call
+    // bucket 0 is ubatch up to 8 tokens, bucket 1 is the rest
+    void log_turn_stats() const;
 
 private:
     struct impl;
