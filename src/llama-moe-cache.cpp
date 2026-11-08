@@ -92,71 +92,42 @@ struct moe_cache_lru {
             prev[s] = s - 1;
             next[s] = s + 1 < n_slots ? s + 1 : -1;
         }
-        head = 0;
-        tail = n_slots - 1;
-        uses.assign(n_slots, 0);
-        hot.assign(n_slots, 0);
+        for (int c = 0; c < n_class; ++c) {
+            head[c] = -1;
+            tail[c] = -1;
+        }
+        head[0] = 0;
+        tail[0] = n_slots - 1;
+        list_of.assign(n_slots, 0);
+        crf.assign((size_t) n_layer*n_expert, 0.0f);
+        last_use.assign((size_t) n_layer*n_expert, -1);
+        clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
     }
 
-    // a slot that holds an expert, the zero slot and the free value -1 do not
-    bool is_cached(int32_t s) const {
-        return s >= 0 && s < n_slots;
-    }
-
-    bool is_masked(int32_t e) const {
-        return std::find(masked.begin(), masked.end(), e) != masked.end();
-    }
-
-    // move slot s to the tail (most recently used)
-    void unlink(int32_t s) {
-        if (s == tail) {
+    // move slot s to the most recently used end of list c
+    void move(int32_t s, int c) {
+        const int from = list_of[s];
+        if (from == c && s == tail[from]) {
             return;
         }
         if (prev[s] >= 0) {
             next[prev[s]] = next[s];
         } else {
-            head = next[s];
+            head[from] = next[s];
         }
-        prev[next[s]] = prev[s];
+        if (next[s] >= 0) {
+            prev[next[s]] = prev[s];
+        } else {
+            tail[from] = prev[s];
+        }
 
-        prev[s] = tail;
+        prev[s] = tail[c];
         next[s] = -1;
-        next[tail] = s;
-        tail = s;
-    }
-
-    // slot s was reused, give it one more unit of credit
-    void touch(int32_t s) {
-        uses[s] = std::min(uses[s] + 1, use_limit);
-        unlink(s);
-    }
-
-    // slot s now holds a different expert
-    void touch_new(int32_t s) {
-        uses[s] = initial_credit;
-        unlink(s);
-    }
-
-    // pick the victim of one fill in layer il. rotate and spend one credit on every reused slot of
-    // this layer in the way. if no slot of this layer can be freed, spend the credit of every layer.
-    int32_t evict(int32_t il) {
-        for (;;) {
-            bool spent = false;
-            for (int32_t n = 0; n < n_slots; ++n) {
-                const int32_t s = head;
-                if (!hot[s] && uses[s] == 0) {
-                    return s;
-                }
-                if (!hot[s] && key_of[s] >= 0 && key_of[s] / n_expert == il) {
-                    uses[s]--;
-                    spent = true;
-                }
-                unlink(s);
-            }
-            if (!spent) {
-                break;
-            }
+        if (tail[c] >= 0) {
+            next[tail[c]] = s;
+        } else {
+            head[c] = s;
         }
         tail[c] = s;
         list_of[s] = c;
@@ -228,11 +199,33 @@ struct moe_cache_lru {
             if (!is_selected(il, key_of[s])) {
                 return s;
             }
-            if (!hot[s]) {
-                uses[s]--;
-            }
-            unlink(s);
         }
+        return -1;
+    }
+
+    int32_t victim(int32_t il) const {
+        int32_t res = -1;
+        double res_score = -1.0;
+        for (int c = 0; c < n_class; ++c) {
+            const int32_t s = candidate(c, il);
+            if (s < 0) {
+                continue;
+            }
+            const int32_t key = key_of[s];
+            if (key < 0) {
+                return s; // unused slot
+            }
+            const int64_t age   = clock[key_layer(key)] - last_use[key];
+            const double  score = std::ldexp((double) age, -c); // age/2^class
+            if (score > res_score) {
+                res       = s;
+                res_score = score;
+            }
+        }
+        if (res < 0) {
+            GGML_ABORT("no MoE cache victim");
+        }
+        return res;
     }
 
     struct fill {
@@ -255,23 +248,6 @@ struct moe_cache_lru {
             std::fill(seen.begin(), seen.end(), 0);
             seen_gen = 1;
         }
-
-        int32_t * slots = slot_map[il];
-        const size_t k = n_used > 0 ? (size_t) n_used : 0;
-        // the ids of a token arrive in gate order, so the top n_min_experts of every token stay in the cache
-        // n_min_experts == 0 means keep all k experts (no masking), so it maps to n_keep = k
-        const size_t n_keep = n_min_experts == 0 ? k : std::min<size_t>((size_t) n_min_experts, k);
-
-        kept.clear();
-        if (k > 0) {
-            for (size_t i = 0; i < n_ids; i += k) {
-                const size_t n = std::min(n_keep, n_ids - i);
-                kept.insert(kept.end(), ids + i, ids + i + n);
-            }
-            // sorted, so an expert outside the kept set is looked up by binary search
-            std::sort(kept.begin(), kept.end());
-        }
-
         uniq.clear();
         for (size_t i = 0; i < n_ids; ++i) {
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
@@ -280,17 +256,7 @@ struct moe_cache_lru {
                 uniq.push_back(ids[i]);
             }
         }
-
-        // drop the experts that no token keeps and that are not in the cache yet, the cached ones compute for free
-        masked.clear();
-        if (k > 0 && n_keep < k) {
-            for (int32_t e : uniq) {
-                if (!is_cached(slots[e]) && !std::binary_search(kept.begin(), kept.end(), e)) {
-                    masked.push_back(e);
-                }
-            }
-        }
-        if (uniq.size() - masked.size() > (size_t) n_slots) {
+        if (uniq.size() > (size_t) n_slots) {
             return false;
         }
 
@@ -363,23 +329,13 @@ struct moe_cache_lru {
             } else {
                 n_filled++;
             }
-            key_of[s] = il*n_expert + e;
-            slots[e] = s;
-            hot[s] = 1;
-            touch_new(s);
+            const int32_t key = make_key(il, e);
+            key_of[s] = key;
+            slots[e]  = s;
+            move(s, class_of(key));
             fills.push_back({ e, s });
         }
-
-        // the dropped experts read the zero slot, so their contribution is zero
-        for (size_t i = 0; i < n_ids; ++i) {
-            const int32_t e = ids[i];
-            if (is_masked(e)) {
-                slots[e] = zero_slot;
-            }
-            GGML_ASSERT(slots[e] >= 0);
-        }
-        n_mask = masked.size();
-
+        clock[il] += n_tokens;
         return true;
     }
 };
@@ -1042,8 +998,6 @@ struct llama_moe_cache::impl {
         size_t misses = 0;
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
-        size_t plans  = 0; // plan() calls
-        size_t single = 0; // plan() calls that see one token only
     };
 
     static constexpr int64_t max_batch = 32;
@@ -1052,13 +1006,10 @@ struct llama_moe_cache::impl {
     static constexpr int64_t max_in_graph = 8;
 
     int32_t n_expert_used;
-    int32_t n_min_experts;
 
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
-    // totals at the previous log_turn_stats() call, to report per-turn counters
-    mutable llama_moe_cache_stats stats_logged[2];
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1107,12 +1058,6 @@ struct llama_moe_cache::impl {
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
-        }
-        if (n_min_experts < 0 || n_min_experts > n_expert_used) {
-            throw std::runtime_error("MoE cache minimum experts is out of range");
-        }
-        if (initial_credit < 0 || initial_credit > (int32_t) moe_cache_lru::use_limit) {
-            throw std::runtime_error("MoE cache initial credit is out of range");
         }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
@@ -1784,9 +1729,7 @@ struct llama_moe_cache::impl {
         const layer & l = layers[il];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        // only the kept experts of a batch are uploaded, so that is the demand to compare against the slots
-        const int64_t n_keep = std::min<int64_t>(n_min_experts, n_expert_used);
-        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_keep, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+        if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
@@ -1980,8 +1923,6 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
-        st.plans  += 1;
-        st.single += ids.size() == (size_t) l.n_used ? 1 : 0;
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
@@ -1989,10 +1930,10 @@ struct llama_moe_cache::impl {
         return true;
     }
 
-    // the drop policy applies to every batch size, report the batch mix the plans saw
-    void log_plan_stats() const {
-        auto log = [&](const char * st_name, const stats & s) {
-            if (s.plans == 0) {
+    void log_stats() const {
+        auto log = [](const char * name, const stats & st) {
+            const size_t n = st.hits + st.misses;
+            if (n == 0) {
                 return;
             }
             LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
@@ -2000,34 +1941,12 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
-    }
-
-    void log_stats() const {
-        const llama_moe_cache_stats st[2] = {
-            { stats_small.hits, stats_small.misses, stats_small.masked, stats_small.bytes },
-            { stats_large.hits, stats_large.misses, stats_large.masked, stats_large.bytes },
-        };
-        log_stats("", st);
-        log_plan_stats();
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
-    }
-
-    void log_stats(const char * name, const llama_moe_cache_stats (& st)[2]) const {
-        auto log = [&](const char * st_name, const llama_moe_cache_stats & s) {
-            const size_t n = s.hits + s.misses;
-            if (n == 0) {
-                return;
-            }
-            LLAMA_LOG_INFO("llama_moe_cache: %s%s: hits = %zu, misses = %zu, masked = %zu, hit rate = %.2f%%, uploaded = %.2f MiB\n",
-                name, st_name, s.hits, s.misses, s.masked, 100.0*s.hits/n, s.bytes/1024.0/1024.0);
-        };
-        log("ubatch <= 8", st[0]);
-        log("ubatch  > 8", st[1]);
     }
 };
 
