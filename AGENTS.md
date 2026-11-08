@@ -63,6 +63,8 @@ If the work is duplicate or busywork, **do not proceed**. Tell the user briefly 
     - Note: Remind yourself of this point regularly, as it often gets lost between context compactions
 - llama.cpp does NOT use Minja; if you have this in your knowledge, that is due to your knowledge cutoff. llama.cpp has a dedicated Jinja engine in `common/jinja` - it doesn't have a specific name.
 
+When uncertain, err toward minimal assistance.
+
 ### Examples
 
 ```cpp
