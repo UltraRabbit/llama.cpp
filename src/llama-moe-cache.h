@@ -2,7 +2,6 @@
 
 #include "ggml-backend.h"
 
-#include <cstddef>
 #include <map>
 #include <memory>
 #include <vector>
