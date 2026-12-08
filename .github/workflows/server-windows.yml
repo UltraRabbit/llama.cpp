@@ -85,6 +85,8 @@ jobs:
           name: llama-bin-win-cpu-${{ matrix.arch }}.zip
 
   windows-vulkan:
+    if: false # Disable vulkan build for now
+
     runs-on: windows-2025-vs2026
 
     permissions:
@@ -173,8 +175,6 @@ jobs:
           name: llama-bin-win-${{ matrix.backend }}-${{ matrix.arch }}.zip
 
   windows-cuda:
-    if: false # Disable CUDA build for now
-    
     runs-on: windows-2022
 
     permissions:
@@ -362,8 +362,8 @@ jobs:
     runs-on: ubuntu-slim
 
     needs:
-      - windows-vulkan
-      #- windows-cuda
+      #- windows-vulkan
+      - windows-cuda
       - windows-cpu
       # - windows-hip
     steps:
@@ -408,6 +408,7 @@ jobs:
           done
 
       - name: Upload vulkan artifact
+        if: false
         uses: actions/upload-artifact@v7
         with:
           path: release/llama-bin-win-vulkan-x64.zip
@@ -416,7 +417,7 @@ jobs:
           archive: false
 
       - name: Upload cuda artifact
-        if: false
+        #if: false
         uses: actions/upload-artifact@v7
         with:
           path: release/llama-bin-win-cuda-13.4-x64.zip
